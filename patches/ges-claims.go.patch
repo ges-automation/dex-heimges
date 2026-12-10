@@ -1,16 +1,16 @@
 diff --git a/server/tokens/claims.go b/server/tokens/claims.go
-index 508cb6f607261d16396b70ed93120aa415385128..85677826011a8d612639d48e7c77fbd47c3c0579 100644
+index a2eae93f23af1c4a9e03e3ea6a039b89d1ba6aad..304131c2b072db2af595f4d5fb33cfb041b20fc3 100644
 --- a/server/tokens/claims.go
 +++ b/server/tokens/claims.go
-@@ -8,6 +8,7 @@ import (
+@@ -7,6 +7,7 @@ import (
+ 	"encoding/base64"
+ 	"encoding/json"
  	"fmt"
- 	"hash"
- 	"io"
 +	"strings"
  
  	jose "github.com/go-jose/go-jose/v4"
  
-@@ -135,11 +136,19 @@ func GetAudience(clientID string, scopes []string) Audience {
+@@ -144,11 +145,19 @@ func GetAudience(clientID string, scopes []string) Audience {
  	return aud
  }
  
@@ -32,7 +32,7 @@ index 508cb6f607261d16396b70ed93120aa415385128..85677826011a8d612639d48e7c77fbd4
  
  	return internal.Marshal(sub)
 diff --git a/server/tokens/claims_test.go b/server/tokens/claims_test.go
-index b3a1f6072abdf33f09449de662ea295cf31f31dc..f1eec832e5e03b89c7bfa8cebd7d916c63f53cce 100644
+index b03233ba9b865188babaead12f79b3bdfbf81c95..4ab2ff43bd52c84674f56c7417d23c6839886252 100644
 --- a/server/tokens/claims_test.go
 +++ b/server/tokens/claims_test.go
 @@ -34,6 +34,16 @@ func TestGenSubject(t *testing.T) {

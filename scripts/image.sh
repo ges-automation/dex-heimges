@@ -56,7 +56,7 @@ set -eu
 
 # Exact upstream Dex commit to build.
 DEX_REPO="https://github.com/dexidp/dex.git"
-DEX_COMMIT="0beb8a88f2cbea63b8e0db0f5d9265bb78c5b542"
+DEX_COMMIT="2139517dae531856e2e9195f92985a6a5a39d1ce"
 
 VERSIONED_IMAGE_REPO="ghcr.io/ges-automation/dex-heimges"
 DEV_IMAGE_REPO="dex-heimges"

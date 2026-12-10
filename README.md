@@ -120,7 +120,7 @@ as the ID token and includes the ended session's `sid`. This also applies when
 the session is terminated through the management API. Delivery remains
 asynchronous and best-effort, with no retry queue.
 
-#### Confirmation fallback at `0beb8a8`
+#### Confirmation fallback
 
 The upstream confirmation form posts to `r.URL.Path` with an empty body.
 The handler treats that POST as a local logout. The original `id_token_hint`,
@@ -131,7 +131,7 @@ separate upstream flow that binds the user's confirmation to the current
 browser session and validates the requesting client and return URI before
 redirecting.
 
-#### Other subject consumers at `0beb8a8`
+#### Other subject consumers
 
 - Sign-in hints already compare against a subject generated from the stored
   session. Refresh uses the actual connector and reissues the normalized
