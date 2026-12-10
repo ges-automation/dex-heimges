@@ -1,28 +1,54 @@
 diff --git a/server/tokens/claims.go b/server/tokens/claims.go
-index 508cb6f6..b08c0bc3 100644
+index 508cb6f607261d16396b70ed93120aa415385128..85677826011a8d612639d48e7c77fbd47c3c0579 100644
 --- a/server/tokens/claims.go
 +++ b/server/tokens/claims.go
-@@ -9,6 +9,10 @@ import (
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
  	"hash"
  	"io"
- 
-+	// ===== GES PATCH START: Normalize HEIMGES connector IDs for stable OIDC subjects =====
 +	"strings"
-+	// ===== GES PATCH END: Normalize HEIMGES connector IDs for stable OIDC subjects =====
-+
+ 
  	jose "github.com/go-jose/go-jose/v4"
  
- 	"github.com/dexidp/dex/server/internal"
-@@ -137,6 +141,12 @@ func GetAudience(clientID string, scopes []string) Audience {
+@@ -135,11 +136,19 @@ func GetAudience(clientID string, scopes []string) Audience {
+ 	return aud
+ }
  
++// SubjectConnectorID returns the connector component encoded in an OIDC subject.
++func SubjectConnectorID(connectorID string) string {
++	if strings.HasPrefix(connectorID, "heimges-") {
++		return "heimges"
++	}
++	return connectorID
++}
++
  // GenSubject encodes a (userID, connectorID) pair into an ID token subject.
  func GenSubject(userID string, connID string) (string, error) {
-+	// ===== GES PATCH START: Normalize HEIMGES connector IDs for stable OIDC subjects =====
-+	if strings.HasPrefix(connID, "heimges-") {
-+		connID = "heimges"
-+	}
-+	// ===== GES PATCH END: Normalize HEIMGES connector IDs for stable OIDC subjects =====
-+
  	sub := &internal.IDTokenSubject{
  		UserId: userID,
- 		ConnId: connID,
+-		ConnId: connID,
++		ConnId: SubjectConnectorID(connID),
+ 	}
+ 
+ 	return internal.Marshal(sub)
+diff --git a/server/tokens/claims_test.go b/server/tokens/claims_test.go
+index b3a1f6072abdf33f09449de662ea295cf31f31dc..f1eec832e5e03b89c7bfa8cebd7d916c63f53cce 100644
+--- a/server/tokens/claims_test.go
++++ b/server/tokens/claims_test.go
+@@ -34,6 +34,16 @@ func TestGenSubject(t *testing.T) {
+ 	require.Equal(t, "CgNmb28SA2Jhcg", sub)
+ }
+ 
++func TestGenSubjectHEIMGES(t *testing.T) {
++	for _, connectorID := range []string{"heimges-ldap", "heimges-windows", "heimges"} {
++		t.Run(connectorID, func(t *testing.T) {
++			sub, err := GenSubject("foo", connectorID)
++			require.NoError(t, err)
++			require.Equal(t, "CgNmb28SB2hlaW1nZXM", sub)
++		})
++	}
++}
++
+ func TestAccessTokenHash(t *testing.T) {
+ 	// at_hash value and access_token returned by Google.
+ 	const (

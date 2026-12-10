@@ -22,7 +22,8 @@ dex-heimges/
 ├── README.md
 ├── patches/
 │   ├── ges-claims.go.patch
-│   └── ges-ldap.go.patch
+│   ├── ges-ldap.go.patch
+│   └── ges-logout.patch
 └── scripts/
     ├── cleanup-images.sh
     ├── image-push.sh
@@ -57,7 +58,7 @@ This patch normalizes any connector ID beginning with:
 heimges-
 ```
 
-to the internal connector ID:
+to the following connector component in the subject:
 
 ```text
 heimges
@@ -78,7 +79,7 @@ connectors:
     name: Windows
 ```
 
-are both treated internally as:
+both contribute the following connector component to the subject:
 
 ```text
 heimges
@@ -90,8 +91,66 @@ This allows the same upstream user ID to produce the same stable OIDC subject
 regardless of whether the user authenticated through the LDAP/password path or
 the Windows/authproxy path.
 
-Only the subject-generation behavior is normalized. The configured connector
-IDs remain distinct everywhere else in Dex.
+Dex stores and looks up sessions, user identities, and refresh credentials
+using the actual connector IDs. The normalization affects the subject Dex
+publishes and how logout compares that subject to the current session.
+
+### OpenID Connect Single Logout
+
+In upstream revision `0beb8a8`, RP-Initiated Logout decodes `id_token_hint`
+and compares the subject's connector component directly to the browser
+session's stored connector ID. A token with `heimges` in its subject therefore
+sent a session stored under `heimges-ldap` or `heimges-windows` to the logout
+confirmation page. Dex derives the requesting client from the hint's `aud` or
+`azp` claims, so adding a `client_id` parameter does not fix the connector
+comparison.
+
+The logout patch uses the same connector normalization as subject generation.
+When the connector IDs differ, the signed hint must name the same user and
+carry a nonempty `sid` that exactly matches the session selected by the browser
+cookie. Dex still verifies the cookie, token signature, and issuer and checks
+the requesting client's registered `post_logout_redirect_uri` before redirecting
+with `state`. An exact connector match retains Dex's legacy handling for hints
+without `sid`. For HEIMGES logout, immediate refresh-token revocation for
+session-bound clients is scoped to the same `sid`, protecting a newer credential
+issued to another browser session with the same user, connector, and client.
+
+Dex now generates the back-channel logout token's `sub` through the same code
+as the ID token and includes the ended session's `sid`. This also applies when
+the session is terminated through the management API. Delivery remains
+asynchronous and best-effort, with no retry queue.
+
+#### Confirmation fallback at `0beb8a8`
+
+The upstream confirmation form posts to `r.URL.Path` with an empty body.
+The handler treats that POST as a local logout. The original `id_token_hint`,
+`post_logout_redirect_uri`, and `state` are absent, so Dex displays its local
+logout result. This also happens with other connectors whenever confirmation
+is required. Preserving RP context through confirmation would require a
+separate upstream flow that binds the user's confirmation to the current
+browser session and validates the requesting client and return URI before
+redirecting.
+
+#### Other subject consumers at `0beb8a8`
+
+- Sign-in hints already compare against a subject generated from the stored
+  session. Refresh uses the actual connector and reissues the normalized
+  subject. JWT introspection reads the signed subject, and refresh-token
+  introspection generates the subject from the stored refresh record.
+- Standard token exchange uses the requested connector to validate its source
+  token and uses the common subject generator for the resulting Dex token.
+  The optional ID-JAG exchange compares the connector component of the signed
+  subject to the requested connector ID. Using `heimges-ldap` or
+  `heimges-windows` there fails the comparison. An ID token with the shared
+  subject alone cannot establish which connector authenticated the user, so
+  support for these requests needs a separate source of connector provenance.
+- Session and identity management APIs use the session ID or the actual user
+  and connector IDs. The legacy `ListRefresh` and `RevokeRefresh` APIs instead
+  decode the supplied subject and use its connector component as a storage key.
+  A normalized subject therefore misses the underlying LDAP and Windows
+  records. Supporting those APIs with normalized subjects needs an explicit
+  connector selector or a defined policy for multiple matches. An implicit
+  lookup across connectors could affect the wrong credential.
 
 ### Active Directory LDAP identifiers
 

@@ -1,0 +1,333 @@
+diff --git a/server/backchannel/backchannel.go b/server/backchannel/backchannel.go
+index d1ed698fa04d131757874cd7033b80f5d321f62e..c3fe296e236c237870e342d9bd3db15ec35176c6 100644
+--- a/server/backchannel/backchannel.go
++++ b/server/backchannel/backchannel.go
+@@ -15,9 +15,9 @@ import (
+ 
+ 	"github.com/google/uuid"
+ 
+-	"github.com/dexidp/dex/server/internal"
+ 	"github.com/dexidp/dex/server/oauth2"
+ 	"github.com/dexidp/dex/server/signer"
++	"github.com/dexidp/dex/server/tokens"
+ 	"github.com/dexidp/dex/storage"
+ )
+ 
+@@ -82,10 +82,7 @@ func (n *Notifier) Notify(ctx context.Context, authSession *storage.AuthSession)
+ 		return
+ 	}
+ 
+-	subject, err := internal.Marshal(&internal.IDTokenSubject{
+-		UserId: authSession.UserID,
+-		ConnId: authSession.ConnectorID,
+-	})
++	subject, err := tokens.GenSubject(authSession.UserID, authSession.ConnectorID)
+ 	if err != nil {
+ 		n.Logger.ErrorContext(ctx, "logout: failed to marshal backchannel subject", "err", err)
+ 		return
+diff --git a/server/logout/logout.go b/server/logout/logout.go
+index 70e9d68d3f18cc431650ea0b41acd52a9fc966c2..c6bfadc2ff43bb8ed753559d67ca4b0c11c56483 100644
+--- a/server/logout/logout.go
++++ b/server/logout/logout.go
+@@ -221,7 +221,14 @@ func (h *Handler) revokeSessionBoundTokens(ctx context.Context, authSession *sto
+ 		}
+ 	}
+ 
+-	h.Issuer.Refresh.RevokeClients(ctx, authSession.UserID, authSession.ConnectorID, bound)
++	connectorID := authSession.ConnectorID
++	if tokens.SubjectConnectorID(connectorID) != connectorID {
++		// Another browser session can own the current refresh token for this
++		// user, connector, and client. Keep it when ending a HEIMGES session.
++		h.Issuer.Refresh.RevokeSessionClients(ctx, authSession.UserID, connectorID, authSession.ID, bound)
++		return
++	}
++	h.Issuer.Refresh.RevokeClients(ctx, authSession.UserID, connectorID, bound)
+ }
+ 
+ // idTokenHint holds the parts of a verified id_token_hint that logout cares about.
+@@ -244,19 +251,17 @@ func logoutStatesEqual(a, b *storage.LogoutState) bool {
+ }
+ 
+ // matches reports whether the hint describes the given session. A hint carrying a sid
+-// must match it exactly; one without a sid falls back to the subject alone, which is
+-// all a token issued by an older dex can offer.
++// must match it exactly. A sid-less legacy hint must match the stored connector
++// ID exactly because a normalized subject can represent multiple connectors.
+ func (h idTokenHint) matches(authSession *storage.AuthSession) bool {
+-	if authSession == nil {
+-		return false
+-	}
+-	if h.userID != authSession.UserID || h.connectorID != authSession.ConnectorID {
++	if authSession == nil || h.userID != authSession.UserID {
+ 		return false
+ 	}
+-	if h.sessionID == "" {
+-		return true
++	if h.connectorID == authSession.ConnectorID {
++		return h.sessionID == "" || h.sessionID == authSession.ID
+ 	}
+-	return h.sessionID == authSession.ID
++	return h.sessionID != "" && h.sessionID == authSession.ID &&
++		h.connectorID == tokens.SubjectConnectorID(authSession.ConnectorID)
+ }
+ 
+ // parseIDTokenHint verifies the hint and extracts the subject, requesting client and
+diff --git a/server/server_logout_test.go b/server/server_logout_test.go
+index 10ff17ac39fdd57bb589d685aba12445d09111ca..a9fc11912ce413723747996d3f8cc34b4d5c4004 100644
+--- a/server/server_logout_test.go
++++ b/server/server_logout_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
++	"net/http/cookiejar"
+ 	"net/http/httptest"
+ 	"net/url"
+ 	"strings"
+@@ -289,6 +290,185 @@ func TestHandleLogoutWithValidHint(t *testing.T) {
+ 	}
+ }
+ 
++func TestHEIMGESRPInitiatedLogout(t *testing.T) {
++	const (
++		clientID  = "web"
++		callback  = "https://example.com/callback"
++		returnURI = "https://example.com/done?from=dex"
++	)
++	for _, connectorID := range []string{"heimges-ldap", "heimges-windows"} {
++		t.Run(connectorID, func(t *testing.T) {
++			ctx := t.Context()
++			rp, wait := startBackchannelRP(t, http.StatusOK)
++			httpServer, server := newTestServerWith(t, []storage.Connector{mockConnector(connectorID)}, func(c *Config) {
++				c.SessionConfig = testSessionConfig()
++			})
++			t.Cleanup(httpServer.Close)
++			require.NoError(t, server.storage.CreateClient(ctx, storage.Client{
++				ID: clientID, Secret: "secret",
++				RedirectURIs:           []string{callback},
++				PostLogoutRedirectURIs: []string{returnURI},
++				BackchannelLogoutURI:   rp.URL + "/" + clientID,
++				RefreshTokenLifetime:   storage.RefreshTokenLifetimeSession,
++			}))
++
++			login := func() (cookie *http.Cookie, response tokens.Response, sid string) {
++				t.Helper()
++				dexURL, err := url.Parse(httpServer.URL)
++				require.NoError(t, err)
++				jar, err := cookiejar.New(nil)
++				require.NoError(t, err)
++				browser := &http.Client{
++					Jar: jar,
++					CheckRedirect: func(req *http.Request, _ []*http.Request) error {
++						if req.URL.Host != dexURL.Host {
++							return http.ErrUseLastResponse
++						}
++						return nil
++					},
++				}
++				query := url.Values{
++					"client_id": {clientID}, "redirect_uri": {callback},
++					"scope": {"openid offline_access"}, "response_type": {"code"},
++				}
++				resp, err := browser.Get(httpServer.URL + "/auth?" + query.Encode())
++				require.NoError(t, err)
++				defer resp.Body.Close()
++				require.Equal(t, http.StatusSeeOther, resp.StatusCode)
++				location, err := resp.Location()
++				require.NoError(t, err)
++				code := location.Query().Get("code")
++				require.NotEmpty(t, code, location.String())
++
++				rr := postToken(t, server, httpServer, url.Values{
++					"grant_type": {oauth2.GrantTypeAuthorizationCode}, "code": {code},
++					"client_id": {clientID}, "client_secret": {"secret"}, "redirect_uri": {callback},
++				})
++				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
++				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
++				sid, _ = idTokenClaims(t, response.IDToken)["sid"].(string)
++				require.NotEmpty(t, sid)
++				require.NotEmpty(t, response.RefreshToken)
++				for _, c := range jar.Cookies(dexURL) {
++					if c.Name == "dex_session" {
++						return c, response, sid
++					}
++				}
++				t.Fatal("login did not set the session cookie")
++				return nil, response, sid
++			}
++
++			logout := func(cookie *http.Cookie, token string) {
++				t.Helper()
++				query := url.Values{"id_token_hint": {token}, "post_logout_redirect_uri": {returnURI}, "state": {"original state"}}
++				req := httptest.NewRequest(http.MethodGet, "/logout?"+query.Encode(), nil)
++				req.AddCookie(cookie)
++				rr := httptest.NewRecorder()
++				server.ServeHTTP(rr, req)
++				require.Equal(t, http.StatusFound, rr.Code, rr.Body.String())
++				require.Equal(t, returnURI+"&state=original+state", rr.Header().Get("Location"))
++				cleared := false
++				for _, c := range rr.Result().Cookies() {
++					if c.Name == cookie.Name && c.MaxAge < 0 {
++						cleared = true
++					}
++				}
++				require.True(t, cleared, "logout must clear the session cookie")
++			}
++
++			firstCookie, first, firstSID := login()
++			otherCookie, other, otherSID := login()
++			require.NotEqual(t, firstSID, otherSID)
++			otherSession, err := server.storage.GetAuthSession(ctx, otherSID)
++			require.NoError(t, err)
++			require.Equal(t, connectorID, otherSession.ConnectorID)
++			offline, err := server.storage.GetOfflineSessions(ctx, otherSession.UserID, connectorID)
++			require.NoError(t, err)
++			require.Contains(t, offline.Refresh, clientID)
++			otherRef := offline.Refresh[clientID]
++			require.Equal(t, otherSID, otherRef.SessionID)
++
++			logout(firstCookie, first.IDToken)
++			_, err = server.storage.GetAuthSession(ctx, firstSID)
++			require.ErrorIs(t, err, storage.ErrNotFound)
++			_, err = server.storage.GetAuthSession(ctx, otherSID)
++			require.NoError(t, err)
++			_, err = server.storage.GetRefresh(ctx, otherRef.ID)
++			require.NoError(t, err, "an independent session's refresh token must survive")
++			for _, call := range wait(1) {
++				claims := idTokenClaims(t, call.token)
++				require.Equal(t, firstSID, claims["sid"])
++				require.Equal(t, clientID, claims["aud"])
++				require.Equal(t, idTokenClaims(t, first.IDToken)["sub"], claims["sub"])
++			}
++
++			logout(otherCookie, other.IDToken)
++			_, err = server.storage.GetRefresh(ctx, otherRef.ID)
++			require.ErrorIs(t, err, storage.ErrNotFound)
++			_, next, nextSID := login()
++			require.NotEqual(t, otherSID, nextSID)
++			require.NotEqual(t, firstSID, nextSID)
++			require.Equal(t, idTokenClaims(t, first.IDToken)["sub"], idTokenClaims(t, next.IDToken)["sub"])
++		})
++	}
++}
++
++func TestHEIMGESLogoutRejectsInvalidHintsAndRedirects(t *testing.T) {
++	const (
++		userID      = "test-user"
++		connectorID = "heimges-ldap"
++		sessionID   = "current-session"
++		clientID    = "web"
++		returnURI   = "https://example.com/done"
++	)
++	httpServer, server := newTestServerWithSessions(t, nil)
++	t.Cleanup(httpServer.Close)
++	require.NoError(t, server.storage.CreateClient(t.Context(), storage.Client{
++		ID: clientID, PostLogoutRedirectURIs: []string{returnURI},
++	}))
++	newTestAuthSession(t, server, userID, connectorID, sessionID)
++	newTestAuthSession(t, server, userID, connectorID, "other-session")
++
++	for _, tc := range []struct {
++		name, userID, connectorID, sid, clientID, redirect string
++		invalidSignature                                   bool
++		wantStatus                                         int
++		wantText                                           string
++	}{
++		{"wrong user", "other-user", connectorID, sessionID, clientID, returnURI, false, http.StatusOK, "Do you want to log out?"},
++		{"wrong sid", userID, connectorID, "other-session", clientID, returnURI, false, http.StatusOK, "Do you want to log out?"},
++		{"missing sid", userID, connectorID, "", clientID, returnURI, false, http.StatusOK, "Do you want to log out?"},
++		{"unrelated connector", userID, "mock", sessionID, clientID, returnURI, false, http.StatusOK, "Do you want to log out?"},
++		{"invalid signature", userID, connectorID, sessionID, clientID, returnURI, true, http.StatusBadRequest, "Invalid id_token_hint."},
++		{"unknown client", userID, connectorID, sessionID, "unknown", returnURI, false, http.StatusBadRequest, "Invalid client."},
++		{"unregistered redirect", userID, connectorID, sessionID, clientID, "https://example.com/other", false, http.StatusBadRequest, "Unregistered post_logout_redirect_uri."},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			token := newTestIDToken(t, server, tc.clientID, tc.userID, tc.connectorID, tc.sid)
++			if tc.invalidSignature {
++				lastDot := strings.LastIndex(token, ".")
++				sig, err := base64.RawURLEncoding.DecodeString(token[lastDot+1:])
++				require.NoError(t, err)
++				sig[0] ^= 1
++				token = token[:lastDot+1] + base64.RawURLEncoding.EncodeToString(sig)
++			}
++			query := url.Values{"id_token_hint": {token}, "post_logout_redirect_uri": {tc.redirect}}
++			req := httptest.NewRequest(http.MethodPost, "/logout?"+query.Encode(), nil)
++			req.AddCookie(testSessionCookie(sessionID))
++			rr := httptest.NewRecorder()
++			server.ServeHTTP(rr, req)
++
++			require.Equal(t, tc.wantStatus, rr.Code, rr.Body.String())
++			require.Contains(t, rr.Body.String(), tc.wantText)
++			require.Empty(t, rr.Header().Get("Location"))
++			for _, sid := range []string{sessionID, "other-session"} {
++				_, err := server.storage.GetAuthSession(t.Context(), sid)
++				require.NoError(t, err)
++			}
++		})
++	}
++}
++
+ func TestHandleLogoutUnregisteredRedirectURI(t *testing.T) {
+ 	httpServer, server := newTestServerWithSessions(t, nil)
+ 	defer httpServer.Close()
+diff --git a/server/tokens/refresh_store.go b/server/tokens/refresh_store.go
+index b25a5afd274d650cdba5f3749bc8f6e5cee4554b..9c6b53b2b497d984a6fd7b7d7541591e8c1b4c92 100644
+--- a/server/tokens/refresh_store.go
++++ b/server/tokens/refresh_store.go
+@@ -311,6 +311,17 @@ func (rt *RefreshStore) updateOfflineSession(ctx context.Context, refresh *stora
+ // user/connector pair, in one pass over the offline session. Every other client's
+ // token is left alone. See RevokeAll for the unscoped variant.
+ func (rt *RefreshStore) RevokeClients(ctx context.Context, userID, connectorID string, clientIDs []string) {
++	rt.revokeClients(ctx, userID, connectorID, "", clientIDs)
++}
++
++// RevokeSessionClients revokes only refresh tokens that name the given session.
++func (rt *RefreshStore) RevokeSessionClients(ctx context.Context, userID, connectorID, sessionID string, clientIDs []string) {
++	if sessionID != "" {
++		rt.revokeClients(ctx, userID, connectorID, sessionID, clientIDs)
++	}
++}
++
++func (rt *RefreshStore) revokeClients(ctx context.Context, userID, connectorID, sessionID string, clientIDs []string) {
+ 	if len(clientIDs) == 0 {
+ 		return
+ 	}
+@@ -322,9 +333,9 @@ func (rt *RefreshStore) RevokeClients(ctx context.Context, userID, connectorID s
+ 		}
+ 	}
+ 
+-	rt.revoke(ctx, userID, connectorID, func(id string) bool {
++	rt.revoke(ctx, userID, connectorID, func(id string, ref *storage.RefreshTokenRef) bool {
+ 		_, ok := revoking[id]
+-		return ok
++		return ok && (sessionID == "" || ref.SessionID == sessionID)
+ 	})
+ }
+ 
+@@ -333,7 +344,7 @@ func (rt *RefreshStore) RevokeClients(ctx context.Context, userID, connectorID s
+ // user's sessions or deletes their identity — not something an ordinary RP-initiated
+ // logout does.
+ func (rt *RefreshStore) RevokeAll(ctx context.Context, userID, connectorID string) {
+-	rt.revoke(ctx, userID, connectorID, func(string) bool { return true })
++	rt.revoke(ctx, userID, connectorID, func(string, *storage.RefreshTokenRef) bool { return true })
+ }
+ 
+ // revoke deletes the refresh tokens of every client matching the predicate and
+@@ -344,7 +355,7 @@ func (rt *RefreshStore) RevokeAll(ctx context.Context, userID, connectorID strin
+ // session update would have its reference wiped, we snapshot the token IDs,
+ // remove only those references (the updater sees the latest state, so a
+ // concurrently added reference survives), then delete the tokens.
+-func (rt *RefreshStore) revoke(ctx context.Context, userID, connectorID string, match func(clientID string) bool) {
++func (rt *RefreshStore) revoke(ctx context.Context, userID, connectorID string, match func(clientID string, ref *storage.RefreshTokenRef) bool) {
+ 	offlineSessions, err := rt.storage.GetOfflineSessions(ctx, userID, connectorID)
+ 	if err != nil {
+ 		if !errors.Is(err, storage.ErrNotFound) {
+@@ -355,7 +366,7 @@ func (rt *RefreshStore) revoke(ctx context.Context, userID, connectorID string,
+ 
+ 	tokenIDs := make(map[string]struct{}, len(offlineSessions.Refresh))
+ 	for clientID, ref := range offlineSessions.Refresh {
+-		if match(clientID) {
++		if match(clientID, ref) {
+ 			tokenIDs[ref.ID] = struct{}{}
+ 		}
+ 	}
